@@ -1,0 +1,4 @@
+# runtime state (ledger / artifacts)
+code-review/state/
+__pycache__/
+*.pyc

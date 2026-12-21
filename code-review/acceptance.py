@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""契约等价性验收 —— 三条命令 + 短路顺序 + 去重上限 + 输出不变量 + 端到端。
+
+契约（CM-47「实现规格」）验收三条：
+    1. 机械规则对已知缺陷样本必须非零退出
+    2. 同模型重跑必须被 same_model 挡住
+    3. 文件改动后必须出现 sha_mismatch
+
+运行：python acceptance.py
+退出码：0 = 全部 PASS；1 = 有 FAIL。
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import runner  # noqa: E402
+from judge_independent import judge_independent  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent
+PY = sys.executable
+
+_checks = 0
+_failures = 0
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    global _checks, _failures
+    _checks += 1
+    if not ok:
+        _failures += 1
+    print(f"{'PASS' if ok else 'FAIL'} {name}" + (f" :: {detail}" if detail else ""))
+
+
+def base_record() -> dict:
+    return {
+        "by": "runner",
+        "author_model": "model-a",
+        "reviewer_model": "model-b",
+        "body_ok": True,
+        "artifacts": ["artifacts/a.json"],
+        "child_failed": False,
+        "sha_before": "deadbeef",
+        "sha_after": "deadbeef",
+    }
+
+
+def run_stub(directory: Path, mutate: bool) -> tuple[subprocess.CompletedProcess, Path, Path]:
+    target = directory / "target.py"
+    target.write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    ledger = directory / "closeout.jsonl"
+    artifacts = directory / "artifacts"
+    cmd = [
+        PY, str(ROOT / "runner.py"),
+        "--files", str(target), "--batch-size", "1",
+        "--models", "model-a", "--independent-pass", "--reviewer-model", "model-b",
+        "--topic", "accept", "--ledger", str(ledger), "--artifacts-dir", str(artifacts),
+        "--provider", "stub",
+    ]
+    if mutate:
+        cmd.append("--stub-mutate")
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc, target, ledger
+
+
+def last_record(ledger: Path) -> dict:
+    lines = [line for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return json.loads(lines[-1])
+
+
+def main() -> int:
+    # 契约验收 1：机械规则对已知缺陷样本必须非零退出
+    sample = ROOT / "samples" / "known_defects.py"
+    proc = subprocess.run([PY, str(ROOT / "hygiene_check.py"), str(sample)], capture_output=True, text=True)
+    check("mechanical_known_defect_nonzero", proc.returncode != 0,
+          f"rc={proc.returncode}, findings={len(proc.stdout.splitlines())}")
+
+    # 契约验收 2：同模型重跑必须被 same_model 挡住
+    record = {**base_record(), "reviewer_model": "model-a"}
+    independent, reason = judge_independent(record)
+    check("same_model_blocked", (independent, reason) == (False, "same_model"),
+          f"got ({independent}, {reason})")
+
+    # 契约验收 3：文件改动后必须出现 sha_mismatch
+    record = {**base_record(), "sha_after": "cafebabe"}
+    independent, reason = judge_independent(record)
+    check("sha_mismatch_blocked", (independent, reason) == (False, "sha_mismatch"),
+          f"got ({independent}, {reason})")
+
+    # 五条门全过
+    independent, reason = judge_independent(base_record())
+    check("five_gates_pass", (independent, reason) == (True, None), f"got ({independent}, {reason})")
+
+    # 短路顺序：self_mark 先于 same_model；same_model 先于 no_artifacts
+    record = {**base_record(), "self_marked": True, "reviewer_model": "model-a"}
+    check("short_circuit_self_mark_first", judge_independent(record) == (False, "closeout_self_mark"))
+    record = {**base_record(), "reviewer_model": "model-a", "artifacts": []}
+    check("short_circuit_same_model_before_no_artifacts", judge_independent(record) == (False, "same_model"))
+
+    # no_artifacts / child_failed
+    check("no_artifacts_blocked", judge_independent({**base_record(), "artifacts": []}) == (False, "no_artifacts"))
+    check("child_failed_blocked", judge_independent({**base_record(), "child_failed": True}) == (False, "child_failed"))
+
+    # 输出 JSON 不变量：安全或逻辑项非空 => passed=false
+    verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": "logic", "text": "bug"}]})
+    check("invariant_passed_false_on_logic", verdict["passed"] is False, f"passed={verdict['passed']}")
+
+    # 去重键 + 上限 8
+    verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": "suggestion", "text": "same"} for _ in range(12)]})
+    check("dedupe_same_text_once", len(verdict["findings"]) == 1, f"n={len(verdict['findings'])}")
+    verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": "suggestion", "text": f"f{i}"} for i in range(10)]})
+    check("dedupe_cap_eight", len(verdict["findings"]) == runner.MAX_FINDINGS, f"n={len(verdict['findings'])}")
+
+    # 端到端（stub provider）：独立复审成立 + 哈希绑定
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        proc, target, ledger = run_stub(directory, mutate=False)
+        ok = proc.returncode == 0 and ledger.exists()
+        detail = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else ""
+        check("e2e_stub_runner", ok, detail)
+        if ok:
+            record = last_record(ledger)
+            check("e2e_independent_true", record["independent"] is True and record["independent_reason"] is None,
+                  f"reason={record['independent_reason']}")
+            check("e2e_ledger_sha_bound", record["files"][0]["sha256"] == runner.sha256_file(target))
+
+            # 巡检：文件改动后旧结论失效判红
+            target.write_text(target.read_text(encoding="utf-8") + "\n# changed after closeout\n", encoding="utf-8")
+            patrol = subprocess.run([PY, str(ROOT / "inspect.py"), "--ledger", str(ledger)], capture_output=True, text=True)
+            check("e2e_inspect_stale_after_change", patrol.returncode == 1 and "STALE changed" in patrol.stdout,
+                  f"rc={patrol.returncode}")
+
+    # 端到端（stub provider）：审查期间文件被改 => sha_mismatch
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        proc, target, ledger = run_stub(directory, mutate=True)
+        ok = proc.returncode == 0 and ledger.exists()
+        check("e2e_stub_mutate_runner", ok, (proc.stderr or "").strip().splitlines()[-1] if (proc.stderr or "").strip() else "")
+        if ok:
+            record = last_record(ledger)
+            check("e2e_sha_mismatch_reason", record["independent_reason"] == "sha_mismatch",
+                  f"reason={record['independent_reason']}")
+
+    print(f"SUMMARY pass={_checks - _failures} fail={_failures} of {_checks}")
+    return 0 if _failures == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "values": {
+    "max_file_lines": 600,
+    "max_func_lines": 80,
+    "max_nesting": 4,
+    "max_ccn": 15,
+    "min_pkg_modules": 3
+  },
+  "_history": [
+    {
+      "version": "1.0.0",
+      "date": "2026-12-10",
+      "by": "repo-owner",
+      "reason": "初版：单文件 600 / 单函数 80 / 嵌套 4 / 圈复杂度 15 / 每包至少 3 模块。取值依据：600 行≈一次可完整审查的上限；80 行≈两层屏幕内可读完；嵌套 4 层以上读者无法在脑内维护状态；CCN 15 是业界常见告警线。",
+      "values": {
+        "max_file_lines": 600,
+        "max_func_lines": 80,
+        "max_nesting": 4,
+        "max_ccn": 15,
+        "min_pkg_modules": 3
+      },
+      "adr": "docs/adr/ADR-0001-code-quality-thresholds.md"
+    }
+  ]
+}
