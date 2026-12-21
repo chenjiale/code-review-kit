@@ -43,8 +43,8 @@ python code-review/acceptance.py          # 契约验收，末行 SUMMARY pass=N
 python code-review/hygiene_check.py <file> --baseline code-review/state/hygiene_baseline.json --strict
 
 python code-review/runner.py --files <a.py> --batch-size 1 \
-  --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-4-261123 \
-  --independent-pass --reviewer-model coding-plan/glm-5-4-261123 --topic review
+  --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-3-flash-260828 \
+  --independent-pass --reviewer-model coding-plan/glm-5-3-flash-260828 --topic review
 
 python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 ```
@@ -59,7 +59,7 @@ python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 
 ## 注意
 
-- 模型 ID 是本机 coding plan 的（`deepseek-v4-1-flash` / `glm-5-4`）；换环境时改 `.opencode/agents/*.md` 与命令示例。
+- 模型 ID 是本机 coding plan 的（`deepseek-v4-1-flash` / `glm-5-3-flash`）；换环境时改 `.opencode/agents/*.md` 与命令示例。
 - 机械规则只覆盖 Python AST；JS/Java 需接 ESLint / PMD / Semgrep。
 - `code-review/state/`（台账与产物）被 gitignore，不入库。
 - `vendor/` 为 MIT 第三方参考实现，来源与 sha 见 `vendor/NOTICE.md`。

@@ -1,7 +1,7 @@
 ---
-description: 只读代码审查臂（GLM 5.4）。审逻辑/安全/可维护性，不改文件。
+description: 只读代码审查臂（GLM 5.3 Flash）。审逻辑/安全/可维护性，不改文件。
 mode: subagent
-model: coding-plan/glm-5-4-261123
+model: coding-plan/glm-5-3-flash-260828
 permissions:
   - action: edit
     resource: "*"

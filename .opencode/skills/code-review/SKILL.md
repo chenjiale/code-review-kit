@@ -24,8 +24,8 @@ description: 按 CM-47 契约做代码审查——机械规则→多模型并行
 2. **多模型并行审 + 独立复审（收口台账）**
    ```bash
    python code-review/runner.py --files <a.py,b.py> --batch-size 1 \
-     --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-4-261123 \
-     --independent-pass --reviewer-model coding-plan/glm-5-4-261123 \
+     --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-3-flash-260828 \
+     --independent-pass --reviewer-model coding-plan/glm-5-3-flash-260828 \
      --topic <主题> --models-report code-review/state/models.json
    ```
    评审模型必须 ≠ 作者模型；同模型会被判 `same_model`，不计独立复审。
