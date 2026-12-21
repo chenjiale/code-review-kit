@@ -14,7 +14,7 @@
 竞态（TOCTOU 等）静态判定不可靠，本实现不强行猜测：宁可不报，不制造假阳性。
 每条命中都带 file:line 与代码原文（补齐 CM-47 已知短板：机械臂缺行级定位）。
 
-退出码：0 无命中；1 有命中（或 --strict 且有新增）；2 用法 / 读文件错误。
+退出码：0 无命中（或 --baseline 非 --strict）；1 无基线时有命中 / --strict 且有新增；2 用法 / 读文件错误。
 """
 from __future__ import annotations
 
@@ -101,10 +101,18 @@ def check_call(node: ast.Call, out: list[dict], lines: list[str], rel: str) -> N
             emit(out, lines, rel, node.lineno, "H007", "subprocess shell=True")
 
 
+def _is_none_constant(node) -> bool:
+    return isinstance(node, ast.Constant) and node.value is None
+
+
 def check_compare(node: ast.Compare, out: list[dict], lines: list[str], rel: str) -> None:
-    for op, right in zip(node.ops, node.comparators):
-        if isinstance(op, (ast.Eq, ast.NotEq)) and isinstance(right, ast.Constant) and right.value is None:
+    operands = [node.left, *node.comparators]
+    for index, op in enumerate(node.ops):
+        if isinstance(op, (ast.Eq, ast.NotEq)) and (
+            _is_none_constant(operands[index]) or _is_none_constant(operands[index + 1])
+        ):
             emit(out, lines, rel, node.lineno, "H008", "comparison to None (use `is None`)")
+            break
 
 
 NODE_CHECKS = (
@@ -138,6 +146,12 @@ def scan_file(path: Path) -> list[dict]:
                 checker(node, out, lines, rel)
                 break
     out.sort(key=lambda item: (item["line"], item["rule"]))
+    counts: dict[str, int] = {}
+    for item in out:
+        base = item["key"]
+        counts[base] = counts.get(base, 0) + 1
+        if counts[base] > 1:
+            item["key"] = f"{base}#{counts[base]}"
     return out
 
 
@@ -146,15 +160,20 @@ def load_baseline(path: Path) -> set[str]:
         print(f"WARNING baseline not found, treating as empty: {path}", file=sys.stderr)
         return set()
     try:
-        return set(json.loads(path.read_text(encoding="utf-8")).get("keys", []))
-    except (OSError, json.JSONDecodeError) as exc:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        keys = data.get("keys") if isinstance(data, dict) else None
+        if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+            raise ValueError("baseline JSON must be an object with a 'keys' list")
+        return set(keys)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"ERROR cannot read baseline {path}: {exc}", file=sys.stderr)
         raise SystemExit(2)
 
 
 def write_baseline(path: Path, findings: list[dict]) -> None:
     payload = {"generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-               "tool": Path(__file__).name, "keys": sorted({item["key"] for item in findings})}
+               "tool": Path(__file__).name,
+               "keys": sorted({item["key"] for item in findings if item.get("rule") != "H000"})}
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
@@ -167,6 +186,10 @@ def main() -> int:
     parser.add_argument("--strict", action="store_true", help="有基线时只拦新增")
     args = parser.parse_args()
 
+    if args.record and not args.baseline:
+        print("ERROR --record requires --baseline", file=sys.stderr)
+        return 2
+
     targets = [Path(p) for p in args.files] or [Path(".")]
     files: list[Path] = []
     for target in targets:
@@ -175,11 +198,16 @@ def main() -> int:
         elif target.exists():
             files.append(target)
         else:
-            print(f"WARNING skipped missing target: {target}", file=sys.stderr)
+            print(f"ERROR missing target: {target}", file=sys.stderr)
+            return 2
 
     findings: list[dict] = []
     for file in files:
-        findings.extend(scan_file(file))
+        try:
+            findings.extend(scan_file(file))
+        except OSError as exc:
+            print(f"ERROR cannot read {file}: {exc}", file=sys.stderr)
+            return 2
 
     baseline = load_baseline(args.baseline) if args.baseline else None
     new = [f for f in findings if baseline is not None and f["key"] not in baseline]

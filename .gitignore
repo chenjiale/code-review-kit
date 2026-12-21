@@ -2,3 +2,4 @@
 code-review/state/
 __pycache__/
 *.pyc
+.omo

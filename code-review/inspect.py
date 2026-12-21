@@ -23,6 +23,17 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def resolve_entry_path(raw: str, ledger: Path) -> Path:
+    path = Path(raw)
+    if path.is_absolute() or path.exists():
+        return path
+    for base in (ledger.parent, *ledger.parent.parents):
+        candidate = base / path
+        if candidate.exists():
+            return candidate
+    return path
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="收口台账巡检：哈希变了旧结论失效")
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
@@ -31,25 +42,53 @@ def main() -> int:
     if not args.ledger.exists():
         print(f"ERROR ledger not found: {args.ledger}", file=sys.stderr)
         return 2
+    try:
+        ledger_text = args.ledger.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR cannot read ledger {args.ledger}: {exc}", file=sys.stderr)
+        return 2
 
     stale = 0
     checked = 0
-    for line_no, line in enumerate(args.ledger.read_text(encoding="utf-8").splitlines(), start=1):
+    for line_no, line in enumerate(ledger_text.splitlines(), start=1):
         if not line.strip():
             continue
-        record = json.loads(line)
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            print(f"ERROR invalid JSON in ledger line {line_no}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(record, dict):
+            print(f"ERROR ledger line {line_no} is not a JSON object", file=sys.stderr)
+            return 2
         entries = record.get("files") or [{"file": record.get("file"), "sha256": record.get("sha256")}]
         for entry in entries:
             checked += 1
-            path = Path(entry["file"])
+            raw_file = entry.get("file") if isinstance(entry, dict) else None
+            if not raw_file:
+                stale += 1
+                print(f"STALE invalid entry (ledger line {line_no})")
+                continue
+            path = resolve_entry_path(str(raw_file), args.ledger)
             if not path.exists():
                 stale += 1
-                print(f"STALE missing {entry['file']} (ledger line {line_no})")
+                print(f"STALE missing {raw_file} (ledger line {line_no})")
                 continue
-            current = sha256_file(path)
-            if current != entry.get("sha256"):
+            if not path.is_file():
                 stale += 1
-                print(f"STALE changed {entry['file']} ledger={str(entry.get('sha256'))[:8]} now={current[:8]}")
+                print(f"STALE not a file {raw_file} (ledger line {line_no})")
+                continue
+            try:
+                current = sha256_file(path)
+            except OSError as exc:
+                stale += 1
+                print(f"STALE unreadable {raw_file}: {type(exc).__name__} (ledger line {line_no})")
+                continue
+            expected = entry.get("sha256")
+            expected_norm = expected.strip().lower() if isinstance(expected, str) else ""
+            if not expected_norm or current != expected_norm:
+                stale += 1
+                print(f"STALE changed {raw_file} ledger={str(expected)[:8]} now={current[:8]} (ledger line {line_no})")
 
     print(f"SUMMARY checked={checked} stale={stale}")
     return 1 if stale else 0
