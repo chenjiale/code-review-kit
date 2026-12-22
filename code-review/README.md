@@ -32,8 +32,8 @@ python code-review/hygiene_check.py path/to/file.py --baseline code-review/state
 
 # 完整审查（多模型并行 + 独立复审），provider 默认读 opencode 配置
 python code-review/runner.py --files a.py,b.py --batch-size 1 \
-  --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-3-flash-260828 \
-  --independent-pass --reviewer-model coding-plan/glm-5-3-flash-260828 \
+  --models coding-plan/deepseek-v4-1-flash-261214 \
+  --independent-pass --reviewer-model coding-plan/deepseek-v4-1-flash-economy-261214 \
   --topic EXP-1 --models-report code-review/state/models.json
 
 # 巡检：哈希变了 -> STALE，rc=1
@@ -56,7 +56,7 @@ python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 
 ```bash
 # 1) 机械规则对已知缺陷样本必须非零退出
-python code-review/hygiene_check.py code-review/samples/known_defects.py; echo rc=$?   # rc != 0
+python code-review/hygiene_check.py code-review/samples/known_defects.py; echo rc=$?   # rc == 1
 
 # 2) 同模型重跑必须被 same_model 挡住
 python code-review/judge_independent.py --selftest        # 含 same_model 用例
@@ -76,8 +76,9 @@ artifacts[], attempted_artifacts[], min_reviewers, verdicts, ts`
 ## 已知短板（照原文，不粉饰）
 
 - 机械规则只覆盖 Python AST；JS/Java 需接 ESLint / PMD / Semgrep 等（`rubric` 与模型审仍可复用）。
-- 本机 coding-plan 实测可用：`deepseek-v4-1-flash` / `deepseek-v4-pro` / `glm-5-3-flash` / `ark-code-latest`；
-  `qwen3-32b`、`doubao-*` 在该 plan 返回 `UnsupportedModel`（换 plan / provider 即可，不影响契约）。
+- 本机 coding-plan 实测可用：`deepseek-v4-1-flash` / `deepseek-v4-1-flash-economy` / `deepseek-v4-pro` / `ark-code-latest`；
+  `glm-5-3-flash`、`glm-5-4` 在完整文件 prompt 上可能 120s 读超时；`qwen3-32b`、`doubao-*` 在该 plan 返回 `UnsupportedModel`
+  （换 plan / provider 即可，不影响契约）。
 - 竞态（TOCTOU 等）静态判定不可靠，机械臂不做猜测。
 - 审查标准（rubric）是默认值，质量取决于你替换成什么。
 - 判定规则在部分类别有反向副作用，别把「命中数」当成「准确率」。

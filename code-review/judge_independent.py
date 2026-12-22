@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -35,6 +37,25 @@ REASON_CODES = (
     "sha_mismatch",
 )
 INDEPENDENT_WRITERS = ("runner", "code-review-runner")
+MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
+
+
+def _is_self_marked(value) -> bool:
+    if value is None or value is False:
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("", "false", "0", "no", "off")
+    return bool(value)
+
+
+def _model_key(value) -> str:
+    return value.strip().casefold() if isinstance(value, str) else ""
+
+
+def _valid_sha(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
 def _valid_artifacts(artifacts) -> bool:
@@ -43,9 +64,21 @@ def _valid_artifacts(artifacts) -> bool:
     for item in artifacts:
         if not isinstance(item, str) or not item:
             return False
+        path = Path(item)
         try:
-            data = json.loads(Path(item).read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
+            if path.is_symlink():
+                return False
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags)
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_ARTIFACT_BYTES:
+                    return False
+                raw_bytes = handle.read(MAX_ARTIFACT_BYTES + 1)
+            if len(raw_bytes) > MAX_ARTIFACT_BYTES:
+                return False
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, TypeError, RecursionError):
             return False
         if not isinstance(data, dict):
             return False
@@ -54,24 +87,28 @@ def _valid_artifacts(artifacts) -> bool:
 
 def judge_independent(record: dict) -> tuple[bool, str | None]:
     """五条门按契约顺序短路，返回 (independent, reason)。"""
-    # ⑤ 收口路径不许自标：independent=true 只能由持有真实证据的 runner 写
-    if record.get("self_marked") is True or record.get("by") not in INDEPENDENT_WRITERS:
+    if not isinstance(record, dict):
         return False, "closeout_self_mark"
-    # ④ 评审模型 ≠ 作者模型（作者缺失时无法证明不同，fail-closed）
-    author = record.get("author_model")
-    reviewer = record.get("reviewer_model")
-    if not author or (reviewer is not None and author == reviewer):
+    # 1) 收口路径不许自标：independent=true 只能由持有真实证据的 runner 写
+    if _is_self_marked(record.get("self_marked")) or record.get("by") not in INDEPENDENT_WRITERS:
+        return False, "closeout_self_mark"
+    # 2) 评审模型 ≠ 作者模型（作者/评审缺失时无法证明不同，fail-closed）
+    author = _model_key(record.get("author_model"))
+    reviewer = _model_key(record.get("reviewer_model"))
+    if not author or not reviewer or author == reviewer:
         return False, "same_model"
-    # ① / ② 正文非空 + 产物非空且可解析为 JSON（缺评审产物同样判 no_artifacts）
-    if not reviewer or not record.get("body_ok") or not _valid_artifacts(record.get("artifacts")):
+    # 3) 正文非空 + 产物非空且可解析为 JSON（缺评审产物同样判 no_artifacts）
+    if (record.get("body_ok") is not True
+            or not _valid_artifacts(record.get("artifacts"))):
         return False, "no_artifacts"
-    # 子进程 / 模型调用失败
-    if record.get("child_failed"):
+    # 4) 子进程 / 模型调用失败（字段缺失按 fail-closed 处理）
+    if record.get("child_failed") is not False:
         return False, "child_failed"
-    # ③ 审查期间文件 sha256 未变（字段缺失按 fail-closed 处理）
+    # 5) 审查期间文件 sha256 未变（字段缺失/类型不符按 fail-closed 处理）
     sha_before = record.get("sha_before")
     sha_after = record.get("sha_after")
-    if not sha_before or not sha_after or sha_before != sha_after:
+    if (not _valid_sha(sha_before) or not _valid_sha(sha_after)
+            or sha_before.lower() != sha_after.lower()):
         return False, "sha_mismatch"
     return True, None
 
@@ -84,8 +121,8 @@ def _valid_record(artifact: str) -> dict:
         "body_ok": True,
         "artifacts": [artifact],
         "child_failed": False,
-        "sha_before": "deadbeef",
-        "sha_after": "deadbeef",
+        "sha_before": "a" * 64,
+        "sha_after": "a" * 64,
     }
 
 
@@ -100,14 +137,22 @@ def selftest() -> int:
             ("five_gates_pass", valid, True, None),
             ("same_model", {**valid, "reviewer_model": "model-a"}, False, "same_model"),
             ("missing_author_model", {**valid, "author_model": None}, False, "same_model"),
-            ("sha_mismatch", {**valid, "sha_after": "cafebabe"}, False, "sha_mismatch"),
+            ("missing_reviewer_model", {**valid, "reviewer_model": None}, False, "same_model"),
+            ("sha_mismatch", {**valid, "sha_after": "b" * 64}, False, "sha_mismatch"),
+            ("short_sha_rejected", {**valid, "sha_before": "deadbeef", "sha_after": "deadbeef"},
+             False, "sha_mismatch"),
             ("missing_sha", {**valid, "sha_before": None, "sha_after": None}, False, "sha_mismatch"),
             ("no_artifacts", {**valid, "artifacts": []}, False, "no_artifacts"),
             ("missing_artifact_file", {**valid, "artifacts": [str(Path(tmp) / "missing.json")]},
              False, "no_artifacts"),
             ("unparseable_artifact", {**valid, "artifacts": [str(bad_art)]}, False, "no_artifacts"),
             ("child_failed", {**valid, "child_failed": True}, False, "child_failed"),
+            ("missing_child_failed", {k: v for k, v in valid.items() if k != "child_failed"},
+             False, "child_failed"),
+            ("body_ok_false", {**valid, "body_ok": False}, False, "no_artifacts"),
             ("self_mark", {**valid, "self_marked": True}, False, "closeout_self_mark"),
+            ("self_mark_string", {**valid, "self_marked": "true"}, False, "closeout_self_mark"),
+            ("by_not_runner", {**valid, "by": "someone"}, False, "closeout_self_mark"),
             (
                 "short_circuit_self_mark_before_same_model",
                 {**valid, "self_marked": True, "reviewer_model": "model-a"},
@@ -119,6 +164,18 @@ def selftest() -> int:
                 {**valid, "reviewer_model": "model-a", "artifacts": []},
                 False,
                 "same_model",
+            ),
+            (
+                "short_circuit_no_artifacts_before_child_failed",
+                {**valid, "artifacts": [], "child_failed": True},
+                False,
+                "no_artifacts",
+            ),
+            (
+                "short_circuit_child_failed_before_sha_mismatch",
+                {**valid, "child_failed": True, "sha_after": "b" * 64},
+                False,
+                "child_failed",
             ),
         ]
         failed = 0
@@ -145,7 +202,7 @@ def main() -> int:
     if args.record:
         try:
             record = json.loads(Path(args.record).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             print(f"ERROR cannot read record {args.record}: {exc}", file=sys.stderr)
             return 2
         if not isinstance(record, dict):

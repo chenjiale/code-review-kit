@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import subprocess
 import sys
@@ -25,6 +26,7 @@ ROOT = Path(__file__).resolve().parent
 PY = sys.executable
 
 _ARTIFACT_DIR = tempfile.TemporaryDirectory()
+atexit.register(_ARTIFACT_DIR.cleanup)
 _VALID_ARTIFACT = Path(_ARTIFACT_DIR.name) / "a.json"
 _VALID_ARTIFACT.write_text('{"passed": true, "findings": []}', encoding="utf-8")
 
@@ -46,11 +48,23 @@ def base_record() -> dict:
         "author_model": "model-a",
         "reviewer_model": "model-b",
         "body_ok": True,
-        "artifacts": [str(_VALID_ARTIFACT)],
+        "artifacts": [str(_VALID_ARTIFACT)],  # 有效产物
         "child_failed": False,
-        "sha_before": "deadbeef",
-        "sha_after": "deadbeef",
+        "sha_before": "a" * 64,
+        "sha_after": "a" * 64,
     }
+
+
+def run_cmd(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+        stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
+        return subprocess.CompletedProcess(cmd, 124, stdout=stdout, stderr=stderr)
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 127, stdout="", stderr=f"{type(exc).__name__}: {exc}")
 
 
 def run_stub(directory: Path, mutate: bool) -> tuple[subprocess.CompletedProcess, Path, Path]:
@@ -67,24 +81,31 @@ def run_stub(directory: Path, mutate: bool) -> tuple[subprocess.CompletedProcess
     ]
     if mutate:
         cmd.append("--stub-mutate")
-    proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=120)
+    proc = run_cmd(cmd)
     return proc, target, ledger
 
 
 def last_record(ledger: Path) -> dict | None:
-    lines = [line for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return json.loads(lines[-1]) if lines else None
+    try:
+        lines = [line for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not lines:
+        return None
+    try:
+        record = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def main() -> int:
     # 契约验收 1：机械规则对已知缺陷样本必须非零退出
     sample = ROOT / "samples" / "known_defects.py"
-    proc = subprocess.run([PY, str(ROOT / "hygiene_check.py"), str(sample)],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    proc = run_cmd([PY, str(ROOT / "hygiene_check.py"), str(sample)])
     check("mechanical_known_defect_nonzero",
           proc.returncode == 1 and "H004" in proc.stdout and "H007" in proc.stdout,
-          f"rc={proc.returncode}, findings={len(proc.stdout.splitlines())}")
+          f"rc={proc.returncode}, stdout_lines={len(proc.stdout.splitlines())}")
 
     # 契约验收 2：同模型重跑必须被 same_model 挡住
     record = {**base_record(), "reviewer_model": "model-a"}
@@ -93,7 +114,7 @@ def main() -> int:
           f"got ({independent}, {reason})")
 
     # 契约验收 3：文件改动后必须出现 sha_mismatch
-    record = {**base_record(), "sha_after": "cafebabe"}
+    record = {**base_record(), "sha_after": "b" * 64}
     independent, reason = judge_independent(record)
     check("sha_mismatch_blocked", (independent, reason) == (False, "sha_mismatch"),
           f"got ({independent}, {reason})")
@@ -110,6 +131,7 @@ def main() -> int:
 
     # no_artifacts / child_failed
     check("no_artifacts_blocked", judge_independent({**base_record(), "artifacts": []}) == (False, "no_artifacts"))
+    check("body_ok_blocked", judge_independent({**base_record(), "body_ok": False}) == (False, "no_artifacts"))
     check("child_failed_blocked", judge_independent({**base_record(), "child_failed": True}) == (False, "child_failed"))
 
     # 输出 JSON 不变量：安全或逻辑项非空 => passed=false
@@ -117,6 +139,14 @@ def main() -> int:
     check("invariant_passed_false_on_logic", verdict["passed"] is False, f"passed={verdict['passed']}")
     verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": " Security ", "text": "leak"}]})
     check("invariant_passed_false_on_security", verdict["passed"] is False, f"passed={verdict['passed']}")
+    verdict = runner.normalize_verdict({"passed": "false", "findings": []})
+    check("invariant_passed_string_false", verdict["passed"] is False, f"passed={verdict['passed']}")
+    parsed = runner.parse_verdict(
+        '{"passed": false, "findings": [{"category": "suggestion", "text": "```"}]}'
+    )
+    check("parse_verdict_keeps_backticks",
+          bool(parsed and parsed.get("findings"))
+          and parsed["findings"][0].get("text") == "```")
 
     # 去重键 + 上限 8
     verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": "suggestion", "text": "same"} for _ in range(12)]})
@@ -134,29 +164,33 @@ def main() -> int:
         if ok:
             record = last_record(ledger) or {}
             check("e2e_independent_true",
-                  record.get("independent") is True and record.get("independent_reason") is None,
+                  record.get("independent") is True
+                  and "independent_reason" in record
+                  and record.get("independent_reason") is None,
                   f"reason={record.get('independent_reason')}")
             files = record.get("files") or []
             check("e2e_ledger_sha_bound",
-                  bool(files) and files[0].get("sha256") == runner.sha256_file(target))
+                  bool(files) and isinstance(files[0], dict)
+                  and files[0].get("sha256") == runner.sha256_file(target))
 
             # 巡检：文件改动后旧结论失效判红
             target.write_text(target.read_text(encoding="utf-8") + "\n# changed after closeout\n", encoding="utf-8")
-            patrol = subprocess.run([PY, str(ROOT / "inspect.py"), "--ledger", str(ledger)],
-                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+            patrol = run_cmd([PY, str(ROOT / "inspect.py"), "--ledger", str(ledger)])
             check("e2e_inspect_stale_after_change", patrol.returncode == 1 and "STALE changed" in patrol.stdout,
                   f"rc={patrol.returncode}")
 
     # 端到端（stub provider）：审查期间文件被改 => sha_mismatch
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        proc, target, ledger = run_stub(directory, mutate=True)
+        proc, _, ledger = run_stub(directory, mutate=True)
         ok = proc.returncode == 0 and ledger.exists()
         detail = (proc.stderr or proc.stdout).strip().splitlines()
         check("e2e_stub_mutate_runner", ok, detail[-1] if detail else "")
         if ok:
             record = last_record(ledger) or {}
-            check("e2e_sha_mismatch_reason", record.get("independent_reason") == "sha_mismatch",
+            check("e2e_sha_mismatch_reason",
+                  record.get("independent") is False
+                  and record.get("independent_reason") == "sha_mismatch",
                   f"reason={record.get('independent_reason')}")
 
     print(f"SUMMARY pass={_checks - _failures} fail={_failures} of {_checks}")

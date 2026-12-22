@@ -47,15 +47,16 @@ def finding_key(rel: str, rule: str, code: str) -> str:
 
 def emit(out: list[dict], lines: list[str], rel: str, line: int, rule: str, message: str) -> None:
     code = lines[line - 1].strip() if 0 < line <= len(lines) else ""
+    key_code = re.sub(r"[\"'][^\"']*[\"']", "\"***\"", code) if rule == "H004" else code
     out.append({"file": rel, "line": int(line), "rule": rule, "message": message,
-                "code": code, "key": finding_key(rel, rule, code)})
+                "code": code, "key": finding_key(rel, rule, key_code)})
 
 
 def is_swallowed(handler: ast.ExceptHandler) -> bool:
     for stmt in handler.body:
-        if isinstance(stmt, (ast.Pass, ast.Continue)):
+        if isinstance(stmt, (ast.Pass, ast.Continue, ast.Break)):
             continue
-        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             continue
         return False
     return True
@@ -63,14 +64,22 @@ def is_swallowed(handler: ast.ExceptHandler) -> bool:
 
 def is_fail_open(handler: ast.ExceptHandler) -> bool:
     for stmt in handler.body:
-        if isinstance(stmt, ast.Return) and isinstance(stmt.value, ast.Constant):
-            return stmt.value.value is True or stmt.value.value == 1
+        if isinstance(stmt, ast.Return):
+            if isinstance(stmt.value, ast.Constant):
+                return stmt.value.value is True or stmt.value.value == 1
+            return False
+        if isinstance(stmt, ast.Raise):
+            return False
     return False
 
 
 def check_secrets(lines: list[str], out: list[dict], rel: str) -> None:
     for lineno, text in enumerate(lines, start=1):
-        if SECRET_RE.search(text) and "YOUR_" not in text and "example" not in text.lower():
+        match = SECRET_RE.search(text)
+        if not match:
+            continue
+        snippet = match.group(0)
+        if "YOUR_" not in snippet and "example" not in snippet.lower():
             emit(out, lines, rel, lineno, "H004", "hardcoded secret-like assignment")
 
 
@@ -85,20 +94,34 @@ def check_except(node: ast.ExceptHandler, out: list[dict], lines: list[str], rel
 
 def check_defaults(node, out: list[dict], lines: list[str], rel: str) -> None:
     defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+    name = getattr(node, "name", "<lambda>")
     for default in defaults:
         if isinstance(default, (ast.List, ast.Dict, ast.Set)):
-            emit(out, lines, rel, default.lineno, "H005", f"mutable default in {node.name}()")
+            emit(out, lines, rel, default.lineno, "H005", f"mutable default in {name}()")
         elif isinstance(default, ast.Call) and isinstance(default.func, ast.Name) and default.func.id in ("list", "dict", "set"):
-            emit(out, lines, rel, default.lineno, "H005", f"mutable default in {node.name}()")
+            emit(out, lines, rel, default.lineno, "H005", f"mutable default in {name}()")
+
+
+def _is_subprocess_call(func) -> bool:
+    if isinstance(func, ast.Attribute):
+        return (isinstance(func.value, ast.Name) and func.value.id == "subprocess"
+                and func.attr in ("run", "Popen", "call", "check_call", "check_output"))
+    if isinstance(func, ast.Name):
+        return func.id in ("run", "Popen", "call", "check_call", "check_output")
+    return False
 
 
 def check_call(node: ast.Call, out: list[dict], lines: list[str], rel: str) -> None:
     func = node.func
     if isinstance(func, ast.Name) and func.id in ("eval", "exec"):
         emit(out, lines, rel, node.lineno, "H006", f"dynamic {func.id}()")
+    if not _is_subprocess_call(func):
+        return
     for kw in node.keywords:
-        if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-            emit(out, lines, rel, node.lineno, "H007", "subprocess shell=True")
+        if kw.arg == "shell" and isinstance(kw.value, ast.Constant):
+            value = kw.value.value
+            if value is True or value == 1:
+                emit(out, lines, rel, node.lineno, "H007", "subprocess shell=True")
 
 
 def _is_none_constant(node) -> bool:
@@ -111,13 +134,14 @@ def check_compare(node: ast.Compare, out: list[dict], lines: list[str], rel: str
         if isinstance(op, (ast.Eq, ast.NotEq)) and (
             _is_none_constant(operands[index]) or _is_none_constant(operands[index + 1])
         ):
-            emit(out, lines, rel, node.lineno, "H008", "comparison to None (use `is None`)")
+            hint = "is None" if isinstance(op, ast.Eq) else "is not None"
+            emit(out, lines, rel, node.lineno, "H008", f"comparison to None (use `{hint}`)")
             break
 
 
 NODE_CHECKS = (
     (ast.ExceptHandler, check_except),
-    ((ast.FunctionDef, ast.AsyncFunctionDef), check_defaults),
+    ((ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda), check_defaults),
     (ast.Call, check_call),
     (ast.Compare, check_compare),
 )
@@ -126,13 +150,13 @@ NODE_CHECKS = (
 def parse_source(source: str, path: Path):
     try:
         return ast.parse(source, filename=str(path)), None
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return None, exc
 
 
 def scan_file(path: Path) -> list[dict]:
-    source = path.read_text(encoding="utf-8", errors="replace")
-    lines = source.splitlines()
+    source = path.read_text(encoding="utf-8-sig", errors="replace")
+    lines = [line.rstrip("\r") for line in source.split("\n")]
     rel = relpath(path)
     out: list[dict] = []
     check_secrets(lines, out, rel)
@@ -155,10 +179,12 @@ def scan_file(path: Path) -> list[dict]:
     return out
 
 
-def load_baseline(path: Path) -> set[str]:
+def load_baseline(path: Path, missing_ok: bool = False) -> set[str]:
     if not path.exists():
-        print(f"WARNING baseline not found, treating as empty: {path}", file=sys.stderr)
-        return set()
+        if missing_ok:
+            return set()
+        print(f"ERROR baseline not found: {path}", file=sys.stderr)
+        raise SystemExit(2)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         keys = data.get("keys") if isinstance(data, dict) else None
@@ -192,36 +218,50 @@ def main() -> int:
 
     targets = [Path(p) for p in args.files] or [Path(".")]
     files: list[Path] = []
+    skip_dirs = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
     for target in targets:
         if target.is_dir():
-            files.extend(sorted(p for p in target.rglob("*.py") if "__pycache__" not in p.parts))
+            try:
+                files.extend(sorted(p for p in target.rglob("*.py")
+                                    if not any(part in skip_dirs for part in p.relative_to(target).parts)))
+            except OSError as exc:
+                print(f"ERROR cannot walk {target}: {exc}", file=sys.stderr)
+                return 2
         elif target.exists():
             files.append(target)
         else:
             print(f"ERROR missing target: {target}", file=sys.stderr)
             return 2
+    files = list(dict.fromkeys(files))
 
     findings: list[dict] = []
-    for file in files:
+    for file_path in files:
         try:
-            findings.extend(scan_file(file))
+            findings.extend(scan_file(file_path))
         except OSError as exc:
-            print(f"ERROR cannot read {file}: {exc}", file=sys.stderr)
+            print(f"ERROR cannot read {file_path}: {exc}", file=sys.stderr)
             return 2
 
-    baseline = load_baseline(args.baseline) if args.baseline else None
+    baseline = load_baseline(args.baseline, missing_ok=args.record) if args.baseline else None
     new = [f for f in findings if baseline is not None and f["key"] not in baseline]
 
     for item in findings:
-        print(f"{item['file']}:{item['line']}: {item['rule']}: {item['message']} | {item['code']}")
+        code_display = "***redacted***" if item["rule"] == "H004" else item["code"]
+        print(f"{item['file']}:{item['line']}: {item['rule']}: {item['message']} | {code_display}")
     if baseline is not None:
         print(f"BASELINE new={len(new)}/total={len(findings)} baseline={len(baseline)}")
         for item in new:
             print(f"NEW {item['file']}:{item['line']}: {item['rule']}")
 
     if args.record and args.baseline:
-        write_baseline(args.baseline, findings)
-        print(f"RECORDED {args.baseline} keys={len({f['key'] for f in findings})}")
+        try:
+            write_baseline(args.baseline, findings)
+        except OSError as exc:
+            print(f"ERROR cannot write baseline {args.baseline}: {exc}", file=sys.stderr)
+            return 2
+        recorded_keys = {item["key"] for item in findings if item.get("rule") != "H000"}
+        print(f"RECORDED {args.baseline} keys={len(recorded_keys)}")
+        new = []
 
     if baseline is not None:
         return 1 if (args.strict and new) else 0

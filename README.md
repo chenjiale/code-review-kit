@@ -12,7 +12,7 @@ code-review-kit/
 ├─ .opencode/                      ← opencode 项目级接入
 │  ├─ skills/code-review/SKILL.md
 │  ├─ commands/review.md           → /review
-│  └─ agents/reviewer-ds.md, reviewer-glm.md
+│  └─ agents/reviewer-ds.md, reviewer-economy.md
 └─ code-review/                    ← 实现本体
    ├─ runner.py                   四段流水线 + 收口台账
    ├─ judge_independent.py        五条反刷绿门 + 五 reason 码
@@ -43,8 +43,8 @@ python code-review/acceptance.py          # 契约验收，末行 SUMMARY pass=N
 python code-review/hygiene_check.py <file> --baseline code-review/state/hygiene_baseline.json --strict
 
 python code-review/runner.py --files <a.py> --batch-size 1 \
-  --models coding-plan/deepseek-v4-1-flash-261214,coding-plan/glm-5-3-flash-260828 \
-  --independent-pass --reviewer-model coding-plan/glm-5-3-flash-260828 --topic review
+  --models coding-plan/deepseek-v4-1-flash-261214 \
+  --independent-pass --reviewer-model coding-plan/deepseek-v4-1-flash-economy-261214 --topic review
 
 python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 ```
@@ -59,7 +59,7 @@ python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 
 ## 注意
 
-- 模型 ID 是本机 coding plan 的（`deepseek-v4-1-flash` / `glm-5-3-flash`）；换环境时改 `.opencode/agents/*.md` 与命令示例。
+- 模型 ID 是本机 coding plan 的（`deepseek-v4-1-flash` / `deepseek-v4-1-flash-economy`）；换环境时改 `.opencode/agents/*.md` 与命令示例。
 - 机械规则只覆盖 Python AST；JS/Java 需接 ESLint / PMD / Semgrep。
 - `code-review/state/`（台账与产物）被 gitignore，不入库。
 - `vendor/` 为 MIT 第三方参考实现，来源与 sha 见 `vendor/NOTICE.md`。
