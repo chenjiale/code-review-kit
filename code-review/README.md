@@ -7,6 +7,30 @@
 > 原始三个脚本（`code-review-runner.py` / `code_hygiene_check.py` / `quality_personal_gate.py`）
 > 属私有部署，公开仓核不到；本目录是按契约重建的独立实现，不依赖原脚本。
 
+## 这个方案在说什么
+
+一句话：**它不管「怎么审代码」，只管「怎么证明你确实审过、而且结论没被造假或篡改」。**
+
+它解决的是「假绿」：模型空返回/解析失败被当成通过、同模型自审还标独立复审、审查期间文件被改却还挂旧结论、人手工写台账「已通过」。对应证据链：
+
+1. 审前算 `sha256`，审后再算一次，两次必须一致；
+2. 每个模型的原始结论单独存成 artifact（解析失败也留 `.txt` 原文）；
+3. 收口写一条 ledger（`state/closeout.jsonl`），绑定 sha、模型、产物路径、判定；
+4. 文件以后改动，`inspect.py` 发现 sha 对不上，旧结论自动失效（`STALE`）。
+
+不可改的契约三件套：输出 JSON 不变量（含 `security`/`logic` 则 `passed=false`、去重后上限 8 条）、五个 reason 码与短路顺序（`closeout_self_mark → same_model → no_artifacts → child_failed → sha_mismatch`）、`sha256(文件字节)` 前后各一次与去重键 `sha256("logic\0"+文本)[:16]`。**它不规定「代码好坏怎么判」**，那部分在可替换的 `rubric.md`；定位是「审查的公证处和流水线」，不是「审查的评委」。完整的逐文件说明和一次运行流程见仓库根目录 `README.md` 第 1–6 节。
+
+## 核心词
+
+| 词 | 意思 |
+| --- | --- |
+| 作者臂 / 评审臂 | 作者臂 = 先审模型；评审臂 = 换另一个模型独立重审 |
+| artifact | 某模型对某文件的 JSON 结论（失败时 `.txt` 原文） |
+| ledger | `state/closeout.jsonl`，一行一条记录，绑定 sha/模型/产物/判定 |
+| `independent` | 五条门全过才为 `true`，否则 `false` + `independent_reason` |
+| 机械臂 | AST/正则规则检查，不花模型成本 |
+| baseline | 机械规则存量基线，`--strict` 只拦新增 |
+
 ## 目录
 
 | 文件 | 作用 |
@@ -21,6 +45,32 @@
 | `vendor/` | 结构闸参考实现（MIT，来自 capability 仓 `tools/quality_selfcheck.py`） |
 | `samples/known_defects.py` | 已知缺陷样本（验收机械臂用） |
 | `state/` | 台账与产物（运行时生成，已 gitignore） |
+
+## 每个文件做什么（速览）
+
+- **`hygiene_check.py`**：零模型机械臂，扫 H001–H008（裸 except、吞异常、fail-open、硬编码凭据、可变默认参数、eval/exec、shell=True、`== None`），输出 `file:line` 与代码原文；支持 `--record` 建基线、`--strict` 只拦新增。
+- **`runner.py`**：主流程：读文件算 `sha_before` → 作者臂并行审 → 独立评审臂复审 → 重算 `sha_after` → `judge_independent()` 判门 → 追加台账；解析失败/异常分别落 `no_artifacts`/`child_failed`，不静默通过。
+- **`judge_independent.py`**：五条反刷绿门，按契约顺序短路；`--selftest` 覆盖 20 个边界，`--record` 可单独判一条。
+- **`providers.py`**：解析 `provider/model` 到 `baseURL + apiKey + model_id`，走 OpenAI 兼容 HTTP 调用；失败统一 `ProviderError`；`stub` 用于验收。
+- **`inspect.py`**：重算台账里文件的 sha256，比对一致返回 0，`STALE` 返回 1，台账不存在/不可读/为空返回 2。
+- **`acceptance.py`**：stub 端到端自验收（当前 21 项），锁定契约不变量、短路顺序、去重上限、独立复审与巡检失效。
+- **`rubric.md`**：可替换审查标准（logic/security/style/suggestion）。
+- **`samples/known_defects.py`**：已知缺陷夹具，只给机械臂验收用。
+- **`vendor/`**：MIT 第三方结构闸参考实现，不属于默认流水线。
+- **`state/`**：运行时台账、产物、模型明细与归档。
+
+## 一次运行怎么串起来
+
+```
+hygiene_check.py --strict（机械臂，只拦新增）
+  → runner.py --files ... --independent-pass --reviewer-model ...
+      每文件：读内容 → sha_before → 作者臂 artifact → 评审臂 artifact
+      → sha_after → judge_independent() → 追加 closeout.jsonl
+  → inspect.py --ledger ...（文件改了旧结论 STALE）
+  → acceptance.py（契约自验收）
+```
+
+当前最终一轮对 6 个生产模块得到 6 条 `independent=true` 记录，`acceptance.py` 21/21，`inspect.py` 为 `checked=6 stale=0`。
 
 ## 快速开始
 
