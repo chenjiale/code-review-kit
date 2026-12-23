@@ -67,6 +67,26 @@
 
 实现方式：`ast.parse` 遍历语法树（H001–H003、H005–H008），再按行跑正则（H004）。每条命中生成一个 `key = 文件::规则::代码文本哈希`。
 
+按文件后缀分发到多语言 adapter（统一 finding 结构、输出格式和 baseline 口径）：
+
+| 后缀 | 工具 | 规则前缀 | 默认调用 |
+| --- | --- | --- | --- |
+| `.py` | 内置 Python AST + 正则 | `H001`–`H008` | 无外部依赖 |
+| `.js` / `.jsx` / `.mjs` / `.cjs` / `.ts` / `.tsx` | ESLint | `ESLINT:<ruleId>` | 优先项目 `node_modules/eslint/bin/eslint.js`，否则 PATH 中 `eslint` |
+| `.java` | PMD（自动识别 6/7 命令格式） | `PMD:<rule>` | PATH 中 `pmd`，默认规则集 `rulesets/java/quickstart.xml` |
+
+外部工具相关参数：
+
+```bash
+--eslint-bin <path>        # 指定 ESLint 可执行文件/JS 脚本
+--eslint-config <path>     # 指定 ESLint 配置（如 eslint.config.js）
+--pmd-bin <path>           # 指定 PMD 可执行文件
+--pmd-ruleset <path|name>  # 指定 PMD 规则集文件或内置规则名
+--external-timeout <sec>   # 单个外部工具调用超时，默认 120 秒
+```
+
+外部工具不存在、配置错误、超时、返回非法 JSON 或非预期退出码时统一返回 `2`（fail-closed），不会静默跳过。ESLint 用 `--format json --no-color` 读取 `messages[]`，PMD 用 `-f json` 读取 `files[].violations[]`，都会转成统一的 `file/line/rule/message/code/key`；目录扫描自动收集上述扩展名并跳过 `node_modules`、`.git`、`__pycache__`、`.venv`/`venv`。
+
 两种模式：
 
 - `--record`：把当前所有命中写成基线（首次可创建基线文件）；
@@ -182,6 +202,11 @@
 # 1) 机械臂先过：存量在基线里，只拦新增
 python code-review/hygiene_check.py code-review --baseline code-review/state/hygiene_baseline.json --strict
 
+# 1b) 多语言机械臂（JS/TS 走 ESLint，Java 走 PMD，可分别指定配置/规则集）
+python code-review/hygiene_check.py src \
+  --eslint-config eslint.config.js --pmd-ruleset rulesets/java/quickstart.xml \
+  --baseline code-review/state/hygiene_baseline.json --strict
+
 # 2) 多模型并行审 + 独立复审（当前可用组合）
 python code-review/runner.py --files code-review/a.py,code-review/b.py --batch-size 1 \
   --models coding-plan/deepseek-v4-1-flash-261214 \
@@ -294,6 +319,6 @@ python code-review/inspect.py --ledger code-review/state/closeout.jsonl
 ## 注意
 
 - 模型 ID 是本机 coding plan 的（`deepseek-v4-1-flash` / `deepseek-v4-1-flash-economy`）；换环境时改 `.opencode/agents/*.md` 与命令示例。
-- 机械规则只覆盖 Python AST；JS/Java 需接 ESLint / PMD / Semgrep。
+- 机械规则内置 Python AST 规则，并通过 adapter 接入 ESLint（JS/TS）与 PMD（Java）；使用前需本机安装对应工具并配置规则集，其他语言可继续接 Semgrep 等。
 - `code-review/state/`（台账与产物）被 gitignore，不入库。
 - `vendor/` 为 MIT 第三方参考实现，来源与 sha 见 `vendor/NOTICE.md`。

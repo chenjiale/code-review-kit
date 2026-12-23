@@ -154,6 +154,59 @@ def main() -> int:
     verdict = runner.normalize_verdict({"passed": True, "findings": [{"category": "suggestion", "text": f"f{i}"} for i in range(10)]})
     check("dedupe_cap_eight", len(verdict["findings"]) == 8, f"n={len(verdict['findings'])}")
 
+    # 多语言机械臂 adapter（用假 ESLint/PMD，不依赖本机工具）
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        js_file = directory / "a.js"
+        js_file.write_text("eval(userInput);\n", encoding="utf-8")
+        java_file = directory / "A.java"
+        java_file.write_text(
+            "class A {\n  void f() {\n    String ip = \"10.0.0.1\";\n  }\n}\n",
+            encoding="utf-8",
+        )
+        fake_eslint = directory / "fake_eslint.py"
+        fake_eslint.write_text(
+            "import json, sys\n"
+            "path = sys.argv[-1]\n"
+            "print(json.dumps([{\"filePath\": path, \"messages\": ["
+            "{\"ruleId\": \"no-eval\", \"severity\": 2, \"line\": 1, \"message\": \"eval is unsafe\"}]}]))\n"
+            "raise SystemExit(1)\n",
+            encoding="utf-8",
+        )
+        fake_pmd = directory / "fake_pmd.py"
+        fake_pmd.write_text(
+            "import json, sys\n"
+            "if \"--version\" in sys.argv or \"-version\" in sys.argv:\n"
+            "    print(\"PMD 7.0.0\")\n"
+            "    raise SystemExit(0)\n"
+            "path = sys.argv[sys.argv.index(\"-d\") + 1]\n"
+            "print(json.dumps({\"files\": [{\"filename\": path, \"violations\": ["
+            "{\"beginline\": 3, \"description\": \"hardcoded ip\", \"rule\": \"AvoidUsingHardCodedIP\"}]}]}))\n"
+            "raise SystemExit(4)\n",
+            encoding="utf-8",
+        )
+        adapter_cmd = [
+            PY, str(ROOT / "hygiene_check.py"), str(js_file), str(java_file),
+            "--eslint-bin", str(fake_eslint), "--pmd-bin", str(fake_pmd),
+            "--external-timeout", "30",
+        ]
+        proc = run_cmd(adapter_cmd)
+        check("mechanical_eslint_pmd_adapters",
+              proc.returncode == 1
+              and "ESLINT:no-eval" in proc.stdout
+              and "PMD:AvoidUsingHardCodedIP" in proc.stdout,
+              f"rc={proc.returncode}, stdout={proc.stdout.strip()[:160]}")
+        baseline_file = directory / "adapter_baseline.json"
+        rec = run_cmd(adapter_cmd + ["--baseline", str(baseline_file), "--record"])
+        strict = run_cmd(adapter_cmd + ["--baseline", str(baseline_file), "--strict"])
+        check("mechanical_adapter_baseline_strict",
+              rec.returncode == 0 and strict.returncode == 0 and "new=0" in strict.stdout,
+              f"record_rc={rec.returncode}, strict_rc={strict.returncode}")
+        missing = run_cmd([PY, str(ROOT / "hygiene_check.py"), str(js_file),
+                           "--eslint-bin", str(directory / "missing-eslint")])
+        check("mechanical_missing_tool_rc2", missing.returncode == 2,
+              f"rc={missing.returncode}")
+
     # 端到端（stub provider）：独立复审成立 + 哈希绑定
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)

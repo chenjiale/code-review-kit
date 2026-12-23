@@ -37,7 +37,7 @@
 |---|---|
 | `runner.py` | 四段流水线：多模型并行审 + 独立复审 + 五条门 + 收口台账 |
 | `judge_independent.py` | 五条反刷绿门 + 五个 reason 码（契约核心） |
-| `hygiene_check.py` | 机械规则（AST + 正则），零模型成本，输出带 `file:line` |
+| `hygiene_check.py` | 机械规则（Python AST + 正则 + ESLint/PMD adapter），零模型成本，输出带 `file:line` |
 | `inspect.py` | 收口巡检：哈希变了旧结论失效、按此判红 |
 | `acceptance.py` | 契约等价性验收（三条命令 + 短路/去重/不变量 + 端到端） |
 | `providers.py` | 模型 provider 抽象（OpenAI 兼容 + stub；可替换） |
@@ -48,7 +48,7 @@
 
 ## 每个文件做什么（速览）
 
-- **`hygiene_check.py`**：零模型机械臂，扫 H001–H008（裸 except、吞异常、fail-open、硬编码凭据、可变默认参数、eval/exec、shell=True、`== None`），输出 `file:line` 与代码原文；支持 `--record` 建基线、`--strict` 只拦新增。
+- **`hygiene_check.py`**：零模型机械臂，输出 `file:line` 与代码原文；支持 `--record` 建基线、`--strict` 只拦新增。按后缀分发：`.py` 内置 AST/正则 H001–H008；`.js/.jsx/.mjs/.cjs/.ts/.tsx` 走 ESLint `--format json`（规则前缀 `ESLINT:`）；`.java` 走 PMD `-f json`（规则前缀 `PMD:`）。外部工具缺失/配置错误/输出非法返回 `2`，可用 `--eslint-bin`、`--eslint-config`、`--pmd-bin`、`--pmd-ruleset`、`--external-timeout` 配置。
 - **`runner.py`**：主流程：读文件算 `sha_before` → 作者臂并行审 → 独立评审臂复审 → 重算 `sha_after` → `judge_independent()` 判门 → 追加台账；解析失败/异常分别落 `no_artifacts`/`child_failed`，不静默通过。
 - **`judge_independent.py`**：五条反刷绿门，按契约顺序短路；`--selftest` 覆盖 20 个边界，`--record` 可单独判一条。
 - **`providers.py`**：解析 `provider/model` 到 `baseURL + apiKey + model_id`，走 OpenAI 兼容 HTTP 调用；失败统一 `ProviderError`；`stub` 用于验收。
@@ -79,6 +79,11 @@ hygiene_check.py --strict（机械臂，只拦新增）
 python code-review/hygiene_check.py path/to/file.py
 python code-review/hygiene_check.py path/to/file.py --baseline code-review/state/hygiene_baseline.json --record
 python code-review/hygiene_check.py path/to/file.py --baseline code-review/state/hygiene_baseline.json --strict
+
+# 多语言机械规则（JS/TS -> ESLint，Java -> PMD）
+python code-review/hygiene_check.py src \
+  --eslint-config eslint.config.js --pmd-ruleset rulesets/java/quickstart.xml \
+  --baseline code-review/state/hygiene_baseline.json --strict
 
 # 完整审查（多模型并行 + 独立复审），provider 默认读 opencode 配置
 python code-review/runner.py --files a.py,b.py --batch-size 1 \
@@ -125,7 +130,7 @@ artifacts[], attempted_artifacts[], min_reviewers, verdicts, ts`
 
 ## 已知短板（照原文，不粉饰）
 
-- 机械规则只覆盖 Python AST；JS/Java 需接 ESLint / PMD / Semgrep 等（`rubric` 与模型审仍可复用）。
+- 机械规则内置 Python AST 规则，并通过 adapter 接入 ESLint（JS/TS）与 PMD（Java）；使用前需本机安装对应工具/规则集，其他语言可再接 Semgrep 等（`rubric` 与模型审仍可复用）。
 - 本机 coding-plan 实测可用：`deepseek-v4-1-flash` / `deepseek-v4-1-flash-economy` / `deepseek-v4-pro` / `ark-code-latest`；
   `glm-5-3-flash`、`glm-5-4` 在完整文件 prompt 上可能 120s 读超时；`qwen3-32b`、`doubao-*` 在该 plan 返回 `UnsupportedModel`
   （换 plan / provider 即可，不影响契约）。
